@@ -1,11 +1,12 @@
 const NL = String.fromCharCode(10)
 
 const SYSTEM_PROMPT = [
-  '你是对话助手,负责为一段用户与 AI 助手的对话生成后续提问建议。',
-  '请站在用户的角度,结合用户最近提出的问题与意图,生成 3 个用户接下来最可能想继续的问题或行动。',
+  '你是对话助手,负责为用户生成后续提问建议。',
+  '只根据用户自己的话与意图生成推荐;助手回复仅用于背景理解,不要围绕助手的技术讲解展开。',
   '要求:',
-  '- 紧扣用户最近的目标与提问,具体、可执行,不要泛泛而谈;',
-  '- 不要重复或近似之前已经出现过的提问与推荐;',
+  '- 站在用户立场:生成用户接下来最可能主动提出的问题或行动;',
+  '- 紧扣用户最近的提问与目标,具体、可执行,不要泛泛而谈;',
+  '- 不要重复或近似已推荐过的问题;',
   '- 不要推荐关于 AI 助手内部机制、本插件实现或对话系统本身的问题,除非用户正在主动询问这些;',
   '- 使用与对话相同的语言;',
   '- 每个问题不超过 40 个字;',
@@ -93,6 +94,32 @@ return {
     const CACHE_LIMIT = 64
     let suggestSeq = 0
 
+    // 可配置项(内存态):通过 harness.handle('config') 读取/更新
+    const CONFIG = {
+      count: 3,
+      maxUserChars: 800,
+      maxAssistantChars: 120,
+      avoidPrevious: true,
+    }
+    const historyBySession = new Map() // sessionId -> 最近推荐过的条目(跨轮去重记忆)
+
+    harness.handle('config', (args) => {
+      try {
+        const input = args !== null && typeof args === 'object' ? args : {}
+        if (input !== null && typeof input === 'object' && typeof input.set === 'object' && input.set !== null) {
+          const patch = input.set
+          if (typeof patch.count === 'number' && Number.isInteger(patch.count) && patch.count >= 1 && patch.count <= 6) CONFIG.count = patch.count
+          if (typeof patch.maxUserChars === 'number' && Number.isInteger(patch.maxUserChars) && patch.maxUserChars >= 100) CONFIG.maxUserChars = patch.maxUserChars
+          if (typeof patch.maxAssistantChars === 'number' && Number.isInteger(patch.maxAssistantChars) && patch.maxAssistantChars >= 20) CONFIG.maxAssistantChars = patch.maxAssistantChars
+          if (typeof patch.avoidPrevious === 'boolean') CONFIG.avoidPrevious = patch.avoidPrevious
+          cache.clear()
+        }
+        return { ok: true, config: { count: CONFIG.count, maxUserChars: CONFIG.maxUserChars, maxAssistantChars: CONFIG.maxAssistantChars, avoidPrevious: CONFIG.avoidPrevious } }
+      } catch (error) {
+        return { ok: false, error: errorMessage(error) }
+      }
+    })
+
     harness.handle('recommendations', async (args) => {
       try {
         const input = args !== null && typeof args === 'object' ? args : {}
@@ -170,18 +197,27 @@ return {
         return { ok: false, error: 'no model route available' }
       }
 
-      // 以用户消息为锚点:取最近 3 条用户消息(含其间的助手回复),
-      // 避免助手的长篇技术回答喧宾夺主、推荐跑偏
+      // 以用户消息为锚点:取最近 3 条用户消息的窗口;
+      // 用户消息完整保留,助手回复只留 120 字背景提示——
+      // 避免助手的长篇技术讲解主导上下文、让推荐跑偏(根因修复)
       const userIndexes = []
       for (let i = 0; i < collected.lines.length; i++) {
         if (collected.lines[i].role === 'user') userIndexes.push(i)
       }
       const start = userIndexes.length >= 3 ? userIndexes[userIndexes.length - 3] : 0
       const transcript = collected.lines.slice(start).map((line) => {
-        const speaker = line.role === 'user' ? '用户' : '助手'
-        return speaker + '：' + line.text.slice(0, 1500)
+        if (line.role === 'user') return '用户：' + line.text.slice(0, CONFIG.maxUserChars)
+        const brief = line.text.length > CONFIG.maxAssistantChars ? line.text.slice(0, CONFIG.maxAssistantChars) + '…' : line.text
+        return '(背景)助手回复:' + brief
       }).join(NL + NL)
-      const userText = '以下是对话的最近片段(按时间顺序):' + NL + NL + transcript + NL + NL + '请站在用户的角度,基于以上内容生成 3 个推荐的后续问题或行动。'
+
+      // 跨轮去重记忆:本会话之前推荐过的内容一并交给模型,要求避免重复
+      const previous = historyBySession.get(sessionId) ?? []
+      let avoidBlock = ''
+      if (previous.length > 0) {
+        avoidBlock = NL + NL + '之前已经推荐过(本次请避免重复或近似):' + NL + previous.map((item, index) => String(index + 1) + '. ' + item).join(NL)
+      }
+      const userText = '以下是对话的最近片段(按时间顺序):' + NL + NL + transcript + avoidBlock + NL + NL + '请站在用户的角度,基于以上内容生成 ' + CONFIG.count + ' 个推荐的后续问题或行动。'
 
       // 候选路由:优先 flash 模型,回退会话原模型
       const candidates = []
@@ -207,7 +243,16 @@ return {
       }
 
       const items = parseItems(outcome.text)
-      if (items.length > 0) return { ok: true, items: items.slice(0, 3) }
+      if (items.length > 0) {
+        // 记录到本会话的推荐历史,供下一轮去重
+        if (CONFIG.avoidPrevious) {
+          const history = historyBySession.get(sessionId) ?? []
+          for (const item of items) history.push(item)
+          while (history.length > 12) history.shift()
+          historyBySession.set(sessionId, history)
+        }
+        return { ok: true, items: items.slice(0, CONFIG.count) }
+      }
       const finish = outcome.finish
       if (finish === null || finish === undefined || finish.kind !== 'stop') {
         return { ok: false, error: 'generation did not finish cleanly (' + finishDetail(finish) + ')' + (failures.length > 0 ? '; also tried: ' + failures.join('; ') : '') }

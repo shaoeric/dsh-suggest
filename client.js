@@ -66,6 +66,7 @@ function RecommendationsView(props) {
   const sessionId = props.sessionId
   const inputActions = props.inputActions
   const openFile = props.openFile
+  const useSession = props.useSession
 
   const [view, setView] = React.useState({ phase: 'loading', items: [], error: null })
   const [attempt, setAttempt] = React.useState(0)
@@ -73,8 +74,18 @@ function RecommendationsView(props) {
   const turnNumber = matched !== null && matched !== undefined ? matched.turn : undefined
   const anchorSeq = matched !== null && matched !== undefined ? matched.seq : undefined
 
+  // 新一轮开始后,上一轮的推荐项必须隐藏(避免误触直发);
+  // 产物行保留,与内置 deliverables 行为一致。
+  const latestTurn = typeof useSession === 'function'
+    ? useSession((snapshot) => {
+        const order = snapshot.chat.timeline.turnOrder
+        return Array.isArray(order) && order.length > 0 ? order[order.length - 1] : -1
+      })
+    : -1
+  const isLatest = typeof turnNumber !== 'number' || latestTurn === -1 || latestTurn === turnNumber
+
   React.useEffect(() => {
-    if (typeof sessionId !== 'string' || typeof turnNumber !== 'number') return
+    if (!isLatest || typeof sessionId !== 'string' || typeof turnNumber !== 'number') return
     let cancelled = false
     setView({ phase: 'loading', items: [], error: null })
     host.call('recommendations', { sessionId, turn: turnNumber, seq: anchorSeq })
@@ -99,7 +110,7 @@ function RecommendationsView(props) {
     return () => {
       cancelled = true
     }
-  }, [sessionId, turnNumber, anchorSeq, attempt])
+  }, [sessionId, turnNumber, anchorSeq, attempt, isLatest])
 
   const files = producedFiles(props.turn, props.seq)
 
@@ -115,7 +126,7 @@ function RecommendationsView(props) {
 
   const children = []
 
-  if (view.phase === 'loading' || view.phase === 'ready' || view.phase === 'error') {
+  if (isLatest && (view.phase === 'loading' || view.phase === 'ready' || view.phase === 'error')) {
     let content = []
     let label = '✨ 推荐问题'
     if (view.phase === 'ready') {

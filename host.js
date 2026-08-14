@@ -2,7 +2,8 @@ const NL = String.fromCharCode(10)
 
 const SYSTEM_PROMPT = [
   '你是对话助手,负责为用户生成后续提问建议。',
-  '只根据用户自己的话与意图生成推荐;助手回复仅用于背景理解,不要围绕助手的技术讲解展开。',
+  '以用户自身的话与意图为主线;助手回复用于理解上下文,不要围绕助手正文中的技术讲解生成追问。',
+  '若助手最后一条回复以明确的提议、询问或下一步邀请结尾(例如「需要的话我可以…」「要不要…」「你希望…」),则必须有一条推荐站在用户立场直接接受或推进该提议。',
   '要求:',
   '- 站在用户立场:生成用户接下来最可能主动提出的问题或行动;',
   '- 紧扣用户最近的提问与目标,具体、可执行,不要泛泛而谈;',
@@ -98,7 +99,7 @@ return {
     const CONFIG = {
       count: 3,
       maxUserChars: 800,
-      maxAssistantChars: 120,
+      maxAssistantChars: 200,
       avoidPrevious: true,
     }
     const historyBySession = new Map() // sessionId -> 最近推荐过的条目(跨轮去重记忆)
@@ -198,15 +199,20 @@ return {
       }
 
       // 以用户消息为锚点:取最近 3 条用户消息的窗口;
-      // 用户消息完整保留,助手回复只留 120 字背景提示——
-      // 避免助手的长篇技术讲解主导上下文、让推荐跑偏(根因修复)
+      // 用户消息完整保留;最新一条助手回复保留结尾(提议/邀请通常在结尾),
+      // 其余助手回复只留头部背景提示——避免长篇技术讲解主导上下文
       const userIndexes = []
       for (let i = 0; i < collected.lines.length; i++) {
         if (collected.lines[i].role === 'user') userIndexes.push(i)
       }
       const start = userIndexes.length >= 3 ? userIndexes[userIndexes.length - 3] : 0
-      const transcript = collected.lines.slice(start).map((line) => {
+      const windowLines = collected.lines.slice(start)
+      const transcript = windowLines.map((line, index) => {
         if (line.role === 'user') return '用户：' + line.text.slice(0, CONFIG.maxUserChars)
+        if (index === windowLines.length - 1 && line.text.length > CONFIG.maxAssistantChars) {
+          // 最新一条助手回复:提议/询问/下一步邀请通常出现在结尾,保留尾部而非头部
+          return '(背景)助手最新回复(结尾):' + line.text.slice(-CONFIG.maxAssistantChars)
+        }
         const brief = line.text.length > CONFIG.maxAssistantChars ? line.text.slice(0, CONFIG.maxAssistantChars) + '…' : line.text
         return '(背景)助手回复:' + brief
       }).join(NL + NL)
@@ -217,7 +223,7 @@ return {
       if (previous.length > 0) {
         avoidBlock = NL + NL + '之前已经推荐过(本次请避免重复或近似):' + NL + previous.map((item, index) => String(index + 1) + '. ' + item).join(NL)
       }
-      const userText = '以下是对话的最近片段(按时间顺序):' + NL + NL + transcript + avoidBlock + NL + NL + '请站在用户的角度,基于以上内容生成 ' + CONFIG.count + ' 个推荐的后续问题或行动。'
+      const userText = '以下是对话的最近片段(按时间顺序,最后一条是助手的最新回复):' + NL + NL + transcript + avoidBlock + NL + NL + '请站在用户的角度,基于以上内容生成 ' + CONFIG.count + ' 个推荐的后续问题或行动。'
 
       // 候选路由:优先 flash 模型,回退会话原模型
       const candidates = []

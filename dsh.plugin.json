@@ -1,0 +1,12 @@
+{
+  "name": "dsh-suggest",
+  "description": "Renders three clickable, editable follow-up question suggestions under every agent answer",
+  "version": "0.1.0",
+  "entry": {
+    "name": "dsh-suggest",
+    "inject": []
+  },
+  "client": {
+    "platform": "web"
+  }
+}

@@ -1,0 +1,4 @@
+# dsh-suggest bundle patch: register the plugin row in the host composition.
+- insert:
+    - id: dsh-suggest
+      name: dsh-suggest

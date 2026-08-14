@@ -2,9 +2,11 @@ const NL = String.fromCharCode(10)
 
 const SYSTEM_PROMPT = [
   '你是对话助手,负责为一段用户与 AI 助手的对话生成后续提问建议。',
-  '请基于对话的最新进展,生成 3 个用户接下来最可能提出的问题或要求。',
+  '请站在用户的角度,结合用户最近提出的问题与意图,生成 3 个用户接下来最可能想继续的问题或行动。',
   '要求:',
-  '- 与对话内容紧密相关,具体、可执行,避免空泛;',
+  '- 紧扣用户最近的目标与提问,具体、可执行,不要泛泛而谈;',
+  '- 不要重复或近似之前已经出现过的提问与推荐;',
+  '- 不要推荐关于 AI 助手内部机制、本插件实现或对话系统本身的问题,除非用户正在主动询问这些;',
   '- 使用与对话相同的语言;',
   '- 每个问题不超过 40 个字;',
   '- 不要调用任何工具,不要输出任何解释;',
@@ -66,6 +68,11 @@ function parseItems(raw) {
   return trimmed.split(NL).map(stripMarker).filter((line) => line !== '' && first.indexOf(line[0]) === -1).slice(0, 3)
 }
 
+function finishFailureCode(finish) {
+  if (finish === null || finish === undefined || finish.failure === null || finish.failure === undefined) return null
+  return typeof finish.failure.code === 'string' ? finish.failure.code : null
+}
+
 function finishDetail(finish) {
   if (finish === null || finish === undefined) return 'no finish chunk'
   let detail = String(finish.kind)
@@ -118,6 +125,41 @@ return {
       }
     })
 
+    // 在同 provider 的模型目录里找 id 含 flash 的模型;找不到返回 null
+    async function resolveFlashModel(route) {
+      try {
+        const models = await llm.listModels(route.provider)
+        if (!Array.isArray(models)) return null
+        for (const model of models) {
+          if (model !== null && model !== undefined && typeof model.id === 'string' && model.id.toLowerCase().indexOf('flash') !== -1) {
+            return { provider: route.provider, model: model.id }
+          }
+        }
+      } catch (error) {
+        // 目录不可用则回退
+      }
+      return null
+    }
+
+    // 单个候选路由的一次生成:优先 reasoningEffort off(关闭思考);
+    // 适配器不接受 off 时退回默认行为。
+    async function attemptWith(candidate, userText, sessionId) {
+      let outcome = null
+      try {
+        outcome = await runStream(candidate, userText, sessionId, 'off')
+      } catch (error) {
+        if (errorMessage(error).indexOf('UNSUPPORTED_REASONING_EFFORT') !== -1) {
+          outcome = await runStream(candidate, userText, sessionId, undefined)
+        } else {
+          throw error
+        }
+      }
+      if (outcome !== null && finishFailureCode(outcome.finish) === 'UNSUPPORTED_REASONING_EFFORT') {
+        outcome = await runStream(candidate, userText, sessionId, undefined)
+      }
+      return outcome
+    }
+
     async function generate(sessionId, seq) {
       const anchor = typeof seq === 'number' && Number.isFinite(seq) ? seq : Number.POSITIVE_INFINITY
       const collected = await collectConversation(sessionId, anchor)
@@ -128,36 +170,47 @@ return {
         return { ok: false, error: 'no model route available' }
       }
 
-      const transcript = collected.lines.slice(-24).map((line) => {
+      // 以用户消息为锚点:取最近 3 条用户消息(含其间的助手回复),
+      // 避免助手的长篇技术回答喧宾夺主、推荐跑偏
+      const userIndexes = []
+      for (let i = 0; i < collected.lines.length; i++) {
+        if (collected.lines[i].role === 'user') userIndexes.push(i)
+      }
+      const start = userIndexes.length >= 3 ? userIndexes[userIndexes.length - 3] : 0
+      const transcript = collected.lines.slice(start).map((line) => {
         const speaker = line.role === 'user' ? '用户' : '助手'
         return speaker + '：' + line.text.slice(0, 1500)
       }).join(NL + NL)
-      const userText = '以下是最近的对话记录：' + NL + NL + transcript + NL + NL + '请基于以上对话生成 3 个推荐的后续问题或要求。'
+      const userText = '以下是对话的最近片段(按时间顺序):' + NL + NL + transcript + NL + NL + '请站在用户的角度,基于以上内容生成 3 个推荐的后续问题或行动。'
 
-      // 优先关闭思考模式(reasoningEffort off → thinking disabled),快速生成 JSON;
-      // 适配器若不支持 off(UNSUPPORTED_REASONING_EFFORT),退回默认行为重试一次。
+      // 候选路由:优先 flash 模型,回退会话原模型
+      const candidates = []
+      const flashRoute = await resolveFlashModel(route)
+      if (flashRoute !== null && flashRoute.model !== route.model) candidates.push(flashRoute)
+      candidates.push(route)
+
       let outcome = null
-      try {
-        outcome = await runStream(route, userText, sessionId, 'off')
-      } catch (error) {
-        if (errorMessage(error).indexOf('UNSUPPORTED_REASONING_EFFORT') !== -1) {
-          outcome = await runStream(route, userText, sessionId, undefined)
-        } else {
-          throw error
+      const failures = []
+      for (const candidate of candidates) {
+        try {
+          outcome = await attemptWith(candidate, userText, sessionId)
+          const finish = outcome.finish
+          if (parseItems(outcome.text).length > 0) break
+          if (finish !== null && finish !== undefined && finish.kind === 'stop') break
+          failures.push(finishDetail(finish))
+        } catch (error) {
+          failures.push(errorMessage(error))
         }
       }
-      let finish = outcome.finish
-      const failureCode = finish !== null && finish !== undefined && finish.failure !== null && finish.failure !== undefined ? finish.failure.code : null
-      if (failureCode === 'UNSUPPORTED_REASONING_EFFORT') {
-        outcome = await runStream(route, userText, sessionId, undefined)
-        finish = outcome.finish
+      if (outcome === null) {
+        return { ok: false, error: 'all candidate routes failed' + (failures.length > 0 ? ' (' + failures.join('; ') + ')' : '') }
       }
 
-      // 优先解析已有输出:即使非 stop 结束,只要已产出可解析的内容就采用
       const items = parseItems(outcome.text)
       if (items.length > 0) return { ok: true, items: items.slice(0, 3) }
+      const finish = outcome.finish
       if (finish === null || finish === undefined || finish.kind !== 'stop') {
-        return { ok: false, error: 'generation did not finish cleanly (' + finishDetail(finish) + ')' }
+        return { ok: false, error: 'generation did not finish cleanly (' + finishDetail(finish) + ')' + (failures.length > 0 ? '; also tried: ' + failures.join('; ') : '') }
       }
       return { ok: false, error: 'could not parse suggestions' }
     }
